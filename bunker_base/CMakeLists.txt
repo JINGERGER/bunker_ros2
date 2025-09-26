@@ -30,6 +30,7 @@ find_package(tf2_geometry_msgs)
 
 find_package(bunker_msgs REQUIRED)
 find_package(ugv_sdk REQUIRED)
+find_package(yesense_interface REQUIRED)
 
 include_directories(
   include
@@ -44,6 +45,7 @@ set(DEPENDENCIES
   "tf2_ros"
   "bunker_msgs"
   "sensor_msgs"
+  "yesense_interface"
 )
 
 ## Main body
@@ -58,7 +60,7 @@ add_executable(bunker_base_node
     src/bunker_base_ros.cpp
     src/bunker_base_node.cpp)
 target_link_libraries(bunker_base_node ugv_sdk)
-ament_target_dependencies(bunker_base_node rclcpp tf2 tf2_ros std_msgs nav_msgs sensor_msgs bunker_msgs tf2_geometry_msgs)
+ament_target_dependencies(bunker_base_node rclcpp tf2 tf2_ros std_msgs nav_msgs sensor_msgs bunker_msgs tf2_geometry_msgs yesense_interface)
 
 install(TARGETS bunker_base_node
   DESTINATION lib/${PROJECT_NAME})

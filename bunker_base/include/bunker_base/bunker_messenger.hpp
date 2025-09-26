@@ -13,12 +13,15 @@
 #include <string>
 #include <mutex>
 #include <memory>
+#include <cmath>
 
 #include <rclcpp/rclcpp.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+
+#include "yesense_interface/msg/euler_only.hpp"
 
 #include "bunker_msgs/msg/bunker_status.hpp"
 #include "bunker_msgs/msg/bunker_rc_state.hpp"
@@ -36,6 +39,9 @@ class BunkerMessenger {
   void SetOdometryFrame(std::string frame) { odom_frame_ = frame; }
   void SetBaseFrame(std::string frame) { base_frame_ = frame; }
   void SetOdometryTopicName(std::string name) { odom_topic_name_ = name; }
+  void SetUseIMU(bool use_imu) { use_imu_ = use_imu; }
+  void SetIMUTopicName(std::string name) { imu_topic_name_ = name; }
+  void SetYAWOffset(double offset) { yaw_offset_ = offset; }
 
   void SetSimulationMode(int loop_rate) {
     simulated_robot_ = true;
@@ -55,6 +61,15 @@ class BunkerMessenger {
         "/cmd_vel", 5,
         std::bind(&BunkerMessenger::TwistCmdCallback, this,
                   std::placeholders::_1));
+    
+    // IMU subscriber for external yaw angle
+    if (use_imu_) {
+      euler_sub_ = node_->create_subscription<yesense_interface::msg::EulerOnly>(
+          imu_topic_name_, 10,
+          std::bind(&BunkerMessenger::EulerCallback, this,
+                    std::placeholders::_1));
+    }
+    
     // light_cmd_sub_ = node_->create_subscription<bunker_msgs::msg::BunkerLightCmd>(
     //     "/light_control", 5,
     //     std::bind(&BunkerMessenger::LightCmdCallback, this,
@@ -146,6 +161,9 @@ class BunkerMessenger {
   std::string odom_frame_;
   std::string base_frame_;
   std::string odom_topic_name_;
+  std::string imu_topic_name_ = "/euler_only";
+  bool use_imu_ = true;
+  double yaw_offset_ = 0.0;  // YAW angle offset for calibration
 
   bool simulated_robot_ = false;
   int sim_control_rate_ = 50;
@@ -158,6 +176,7 @@ class BunkerMessenger {
   rclcpp::Publisher<bunker_msgs::msg::BunkerRCState>::SharedPtr rc_status_pub_;
 
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr motion_cmd_sub_;
+  rclcpp::Subscription<yesense_interface::msg::EulerOnly>::SharedPtr euler_sub_;
   // rclcpp::Subscription<bunker_msgs::msg::BunkerLightCmd>::SharedPtr
       // light_cmd_sub_;
 
@@ -167,6 +186,9 @@ class BunkerMessenger {
   double position_x_ = 0.0;
   double position_y_ = 0.0;
   double theta_ = 0.0;
+  double imu_yaw_ = 0.0;
+  bool imu_initialized_ = false;
+  std::mutex imu_mutex_;
 
   rclcpp::Time last_time_;
   rclcpp::Time current_time_;
@@ -185,6 +207,28 @@ class BunkerMessenger {
     bunker_->SetMotionCommand(msg->linear.x, msg->angular.z);
   }
 
+  void EulerCallback(const yesense_interface::msg::EulerOnly::SharedPtr msg) {
+    std::lock_guard<std::mutex> guard(imu_mutex_);
+    
+    // Convert degrees to radians and apply offset if needed
+    double yaw_rad = msg->euler.yaw * M_PI / 180.0 + yaw_offset_;
+    
+    // Normalize angle to [-π, π]
+    while (yaw_rad > M_PI) yaw_rad -= 2 * M_PI;
+    while (yaw_rad < -M_PI) yaw_rad += 2 * M_PI;
+    
+    imu_yaw_ = yaw_rad;
+    imu_initialized_ = true;
+  }
+
+  double getYawFromQuaternion(const geometry_msgs::msg::Quaternion& quat) {
+    tf2::Quaternion q;
+    tf2::fromMsg(quat, q);
+    double roll, pitch, yaw;
+    tf2::Matrix3x3(q).getRPY(roll, pitch, yaw);
+    return yaw;
+  }
+
   
 
   geometry_msgs::msg::Quaternion createQuaternionMsgFromYaw(double yaw) {
@@ -194,7 +238,16 @@ class BunkerMessenger {
   }
 
   void PublishOdometryToROS(const MotionStateMessage &msg, double dt) {
-    // perform numerical integration to get an estimation of pose
+    // Check if we should use IMU fusion
+    if (use_imu_ && imu_initialized_) {
+      PublishOdometryWithIMU(msg, dt);
+    } else {
+      PublishOdometryOriginal(msg, dt);
+    }
+  }
+
+  void PublishOdometryOriginal(const MotionStateMessage &msg, double dt) {
+    // Original odometry calculation using wheel encoders only
     double linear_speed = msg.linear_velocity;
     double angular_speed = msg.angular_velocity;
 
@@ -214,6 +267,60 @@ class BunkerMessenger {
 
     geometry_msgs::msg::Quaternion odom_quat =
         createQuaternionMsgFromYaw(theta_);
+
+    // publish tf transformation
+    geometry_msgs::msg::TransformStamped tf_msg;
+    tf_msg.header.stamp = current_time_;
+    tf_msg.header.frame_id = odom_frame_;
+    tf_msg.child_frame_id = base_frame_;
+
+    tf_msg.transform.translation.x = position_x_;
+    tf_msg.transform.translation.y = position_y_;
+    tf_msg.transform.translation.z = 0.0;
+    tf_msg.transform.rotation = odom_quat;
+
+    tf_broadcaster_->sendTransform(tf_msg);
+
+    // publish odometry and tf messages
+    nav_msgs::msg::Odometry odom_msg;
+    odom_msg.header.stamp = current_time_;
+    odom_msg.header.frame_id = odom_frame_;
+    odom_msg.child_frame_id = base_frame_;
+
+    odom_msg.pose.pose.position.x = position_x_;
+    odom_msg.pose.pose.position.y = position_y_;
+    odom_msg.pose.pose.position.z = 0.0;
+    odom_msg.pose.pose.orientation = odom_quat;
+
+    odom_msg.twist.twist.linear.x = linear_speed;
+    odom_msg.twist.twist.linear.y = 0.0;
+    odom_msg.twist.twist.angular.z = angular_speed;
+
+    odom_pub_->publish(odom_msg);
+  }
+
+  void PublishOdometryWithIMU(const MotionStateMessage &msg, double dt) {
+    // IMU-fused odometry calculation
+    double linear_speed = msg.linear_velocity;
+    double angular_speed = msg.angular_velocity;
+
+    // Use IMU yaw angle instead of integrated angle
+    double current_yaw;
+    {
+      std::lock_guard<std::mutex> guard(imu_mutex_);
+      current_yaw = imu_yaw_;
+      theta_ = current_yaw;  // Sync internal angle with IMU
+    }
+
+    // Calculate position using IMU-corrected yaw
+    double d_x = linear_speed * std::cos(current_yaw) * dt;
+    double d_y = linear_speed * std::sin(current_yaw) * dt;
+
+    position_x_ += d_x;
+    position_y_ += d_y;
+
+    geometry_msgs::msg::Quaternion odom_quat =
+        createQuaternionMsgFromYaw(current_yaw);
 
     // publish tf transformation
     geometry_msgs::msg::TransformStamped tf_msg;

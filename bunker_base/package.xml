@@ -21,6 +21,7 @@
   <depend>tf2_ros</depend>
   <depend>ugv_sdk</depend>
   <depend>bunker_msgs</depend>
+  <depend>yesense_interface</depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
